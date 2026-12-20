@@ -1,9 +1,11 @@
-"""签到请求的核心实现。
+"""签到请求的核心实现（带客户端签名版）。
 
 设计原则：
-1. 接口地址、请求体全部可配置 —— 官方随时会改，改配置比改代码快。
-2. 幂等优先 —— 「已签到」视为成功，不会因为 Actions 触发了两次就报错。
-3. 失败必留证 —— 打印响应片段（脱敏），方便回来改关键词。
+1. 接口地址、请求体仍可配置，但签名模式下由 signer 复刻活动页请求，
+   不再允许「Cookie + URL 裸发」；DOUBAO_SIGN_MODE=0 可退回旧路径做对照。
+2. 幂等优先 —— 「已签到 / 幂等成功」视为成功，不会因为 Actions 触发两次就报错。
+3. 失败必留证 —— 打印响应片段（脱敏），方便回来改判定规则。
+4. 签名模式只发一次，绝不重试（失败的领取尝试可能让账号被短暂锁定）。
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import http, logger
+from . import http, logger, signer
 from .config import Config
 
 # 业务状态
@@ -24,6 +26,11 @@ ALREADY = "ALREADY"
 AUTH_FAILED = "AUTH_FAILED"
 RISK = "RISK"
 FAILED = "FAILED"
+
+# 豆包网关业务码
+CODE_OK = 0
+CODE_NO_CAMPAIGN = 710010702      # 系统错误：通常是签名/风控校验没过，或当前无可领活动
+CODE_LOGIN_EXPIRED = 710012001    # 登录已过期，需要重新抓 Cookie
 
 
 @dataclass
@@ -59,14 +66,18 @@ _UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 def _normalize(text: str) -> str:
-    """把 JSON 里转义的中文还原成真字符。
-
-    很多接口返回的是 "\\u7b7e\\u5230\\u6210\\u529f" 而不是「签到成功」，
-    不还原的话关键词匹配、额度提取会全部失效。
-    """
+    """把 JSON 里转义的中文还原成真字符。"""
     if "\\u" not in text:
         return text
     return _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+def _wire(text: str) -> dict | None:
+    try:
+        value = json.loads(text)
+        return value if isinstance(value, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 def _dig(data: Any, path: str) -> Any:
@@ -105,6 +116,14 @@ def _check_json_path(body: Any, rules: list[str]) -> bool | None:
 
 def _extract_amount(text: str) -> str:
     """从响应里尽量抠出「+200 额度」这类数字，纯锦上添花。"""
+    wire = _wire(text)
+    if wire:
+        data = wire.get("data") or {}
+        if isinstance(data, dict):
+            for key in ("reward_amount", "amount", "credit", "quota", "reward"):
+                value = data.get(key)
+                if isinstance(value, (int, float)):
+                    return str(int(value))
     patterns = [
         r"[+＋]\s*(\d+)\s*(?:活动)?额度",
         r"(?:获得|领取|赠送)[^\d]{0,6}(\d+)\s*(?:活动)?额度",
@@ -122,43 +141,54 @@ class CheckinClient:
         self.config = config
 
     def _classify(self, http_status: int, text: str) -> tuple[str, str]:
+        """判定优先级：已签到关键词 → JSON 规则 → 业务码 → 成功/风控/鉴权关键词 → 2xx 兜底。"""
         lowered = text.lower()
 
-        # 先判「已签到」：响应里往往同时包含「签到」字样，顺序错了会误判成成功
         for keyword in self.config.already_keywords:
             if keyword.lower() in lowered:
                 return ALREADY, f"今日已签到（命中关键词：{keyword}）"
 
-        # 再用 JSON 规则判定（比关键词准，优先于成功关键词）
-        verdict = None
-        if self.config.success_json_path:
-            try:
-                verdict = _check_json_path(json.loads(text), self.config.success_json_path)
-            except (json.JSONDecodeError, TypeError):
-                verdict = None
-        if verdict is True:
-            return SUCCESS, "签到成功（JSON 规则命中）"
+        wire = _wire(text)
+        if self.config.success_json_path and wire is not None:
+            verdict = _check_json_path(wire, self.config.success_json_path)
+            if verdict is True:
+                return SUCCESS, "签到成功（JSON 规则命中）"
 
-        # 结构化判定：豆包接口把业务结果放在 JSON 的 code 字段里，
-        # HTTP 200 只代表网关转发成功（例如 code=710010702 系统错误 也会带上 200）。
-        payload = None
-        try:
-            payload = json.loads(text)
-        except (json.JSONDecodeError, TypeError):
-            payload = None
-        if isinstance(payload, dict):
-            raw_code = payload.get("code", payload.get("status_code"))
-            biz_code = None
-            if raw_code is not None:
+        # —— 结构化业务码：HTTP 200 不等于业务成功 ——
+        if wire is not None:
+            code = wire.get("code", wire.get("status_code"))
+            if isinstance(code, str):
                 try:
-                    biz_code = int(raw_code)
-                except (TypeError, ValueError):
-                    biz_code = None
-            if biz_code is not None:
-                if biz_code != 0:
-                    reason = payload.get("msg") or payload.get("message") or "未知错误"
-                    return FAILED, f"接口返回业务错误 code={biz_code} msg={reason}"
-                return SUCCESS, f"签到成功（业务码 code={biz_code}）"
+                    code = int(code)
+                except ValueError:
+                    code = None
+            if isinstance(code, (int, float)):
+                code = int(code)
+                msg = str(wire.get("msg") or wire.get("message") or "")
+                data = wire.get("data")
+                data = data if isinstance(data, dict) else {}
+
+                if code == CODE_LOGIN_EXPIRED:
+                    return AUTH_FAILED, f"Cookie 可能已失效（code={code} msg={msg}）"
+                if code != CODE_OK:
+                    hint = ""
+                    if code == CODE_NO_CAMPAIGN:
+                        hint = "（多为验签未过 / 当前无可领活动；检查 a_bogus 版本与 msToken）"
+                    return FAILED, f"接口返回业务错误 code={code} msg={msg}{hint}"
+
+                if data.get("checked_in") is True:
+                    if data.get("idempotent") is True:
+                        return ALREADY, "今日已签到（服务端幂等回执）"
+                    amount = data.get("reward_amount")
+                    days = data.get("continuous_days")
+                    extra = []
+                    if isinstance(amount, (int, float)):
+                        extra.append(f"+{int(amount)} 额度")
+                    if isinstance(days, (int, float)):
+                        extra.append(f"连续 {int(days)} 天")
+                    suffix = f"（{' / '.join(extra)}）" if extra else ""
+                    return SUCCESS, f"签到成功（业务码 code=0，checked_in=true）{suffix}"
+                return SUCCESS, "签到成功（业务码 code=0）"
 
         for keyword in self.config.success_keywords:
             if keyword.lower() in lowered:
@@ -172,66 +202,91 @@ class CheckinClient:
             if keyword.lower() in lowered:
                 return AUTH_FAILED, f"Cookie 可能已失效（命中关键词：{keyword}）"
 
-        if 200 <= http_status < 300:
-            return SUCCESS, "签到请求返回 2xx（未配置关键词，按成功处理）"
+        # 只有「非 JSON 响应」才允许 2xx 兜底，避免把错误 JSON 当成功
+        if wire is None and 200 <= http_status < 300:
+            return SUCCESS, "签到请求返回 2xx（响应非 JSON，按成功处理）"
 
         return FAILED, f"签到失败，HTTP {http_status}"
 
     def _should_retry(self, status: str, http_status: int) -> bool:
+        if self.config.sign_mode:
+            return False
         if status in (SUCCESS, ALREADY, AUTH_FAILED):
             return False
-        # 业务明确说不行的（4xx）别硬撞，其余重试
         return not (400 <= http_status < 500 and http_status not in (408, 429))
 
     def run(self) -> CheckinResult:
-        last: CheckinResult | None = None
         started = time.time()
+        attempts = self.config.retries
 
-        for attempt in range(1, self.config.retries + 1):
-            logger.info(f"发起签到请求（第 {attempt}/{self.config.retries} 次）", url=self.config.url)
-
+        if self.config.sign_mode:
             try:
-                response = http.request(
-                    method=self.config.method,
-                    url=self.config.url,
-                    headers=self.config.headers,
-                    body=self.config.body or None,
-                    timeout=self.config.timeout,
+                plan = signer.build(self.config)
+            except signer.SignError as exc:
+                return CheckinResult(status=FAILED, message=f"签名请求构造失败：{exc}", elapsed=time.time() - started)
+
+            info = plan.describe()
+            logger.info(
+                "已构造签名请求",
+                web_id=info["web_id"], msToken=info["msToken"], a_bogus=f"{info['a_bogus_len']}位",
+            )
+            if plan.already_checked_in:
+                logger.info("活动详情显示今日已签到，跳过领取请求")
+                return CheckinResult(
+                    status=ALREADY,
+                    message="今日已签到（活动详情只读判断，未发领取请求）",
+                    elapsed=time.time() - started,
                 )
+            logger.info("发起签到请求（签名模式，单次不重试）", url=plan.url.split("?")[0])
+            try:
+                return self._send(plan.url, plan.headers, plan.body, started)
             except ConnectionError as exc:
-                last = CheckinResult(
-                    status=FAILED,
-                    message=f"网络请求异常：{exc}",
-                    attempts=attempt,
+                return CheckinResult(
+                    status=FAILED, message=f"网络请求异常：{exc}", elapsed=time.time() - started,
                 )
+
+        last: CheckinResult | None = None
+        for attempt in range(1, attempts + 1):
+            logger.info(f"发起签到请求（第 {attempt}/{attempts} 次）", url=self.config.url)
+            try:
+                result = self._send(self.config.url, self.config.headers, self.config.body or None, started, attempt)
+            except ConnectionError as exc:
+                last = CheckinResult(status=FAILED, message=f"网络请求异常：{exc}", attempts=attempt)
                 logger.warn(last.message)
-                if attempt < self.config.retries:
+                if attempt < attempts:
                     self._sleep(attempt)
                 continue
-
-            text = _normalize(response.text or "")
-            snippet = text[:800].replace("\n", " ")
-            status, message = self._classify(response.status, text)
-            last = CheckinResult(
-                status=status,
-                message=message,
-                http_status=response.status,
-                amount=_extract_amount(text),
-                body_snippet=snippet,
-                attempts=attempt,
-            )
-
-            logger.debug(f"HTTP {response.status} → {status}", body=snippet[:200])
-
-            if not self._should_retry(status, response.status):
+            last = result
+            if not self._should_retry(result.status, result.http_status):
                 break
-            if attempt < self.config.retries:
-                logger.warn(f"{message}，准备重试")
+            if attempt < attempts:
+                logger.warn(f"{result.message}，准备重试")
                 self._sleep(attempt)
-
         assert last is not None
         last.elapsed = time.time() - started
         return last
+
+    def _send(self, url: str, headers: dict, body: str | bytes | None, started: float, attempt: int = 1) -> CheckinResult:
+        response = http.request(
+            method=self.config.method,
+            url=url,
+            headers=headers,
+            body=body,
+            timeout=self.config.timeout,
+        )
+        text = _normalize(response.text or "")
+        snippet = text[:800].replace("\n", " ")
+        status, message = self._classify(response.status, text)
+        logger.debug(f"HTTP {response.status} → {status}", body=snippet[:200])
+        return CheckinResult(
+            status=status,
+            message=message,
+            http_status=response.status,
+            amount=_extract_amount(text),
+            body_snippet=snippet,
+            attempts=attempt,
+            elapsed=time.time() - started,
+        )
 
     def _sleep(self, attempt: int) -> None:
         delay = self.config.retry_backoff * attempt + random.uniform(0, 1.5)
