@@ -5,8 +5,8 @@ on:
     # GitHub Actions 的 cron 用 UTC 时间
     # 16:05 UTC = 北京时间次日 00:05
     - cron: "5 16 * * *"
-    # 兜底一次：GitHub 的定时任务偶发延迟甚至丢跑，00:35 再试一遍
-    # 脚本本身是幂等的，已签到会识别成成功，不会重复领也不会报错
+    # 兜底一次：GitHub 的定时任务偶发延迟甚至丢跑
+    # 签名模式下脚本会先用只读接口查「今日已签到」，已签则跳过领取，不会重复发写请求
     - cron: "35 16 * * *"
   workflow_dispatch:
     inputs:
@@ -44,6 +44,13 @@ jobs:
           DOUBAO_CHECKIN_METHOD: ${{ secrets.DOUBAO_CHECKIN_METHOD }}
           DOUBAO_CHECKIN_BODY: ${{ secrets.DOUBAO_CHECKIN_BODY }}
           DOUBAO_EXTRA_HEADERS: ${{ secrets.DOUBAO_EXTRA_HEADERS }}
+          # ---- 签名模式 ----
+          # 设为 "0" 可退回旧的裸发方式做对照；签名模式强制单次、不重试
+          DOUBAO_SIGN_MODE: "1"
+          # 可选：固定设备身份 / 令牌 / 页面停留秒数；留空则运行时自动获取
+          DOUBAO_WEB_ID: ${{ secrets.DOUBAO_WEB_ID }}
+          DOUBAO_MS_TOKEN: ${{ secrets.DOUBAO_MS_TOKEN }}
+          DOUBAO_SIGN_DELAY: ${{ secrets.DOUBAO_SIGN_DELAY }}
           # ---- 判定规则（可选）----
           DOUBAO_SUCCESS_KEYWORDS: ${{ secrets.DOUBAO_SUCCESS_KEYWORDS }}
           DOUBAO_ALREADY_KEYWORDS: ${{ secrets.DOUBAO_ALREADY_KEYWORDS }}
