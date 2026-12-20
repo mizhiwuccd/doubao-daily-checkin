@@ -139,6 +139,27 @@ class CheckinClient:
         if verdict is True:
             return SUCCESS, "签到成功（JSON 规则命中）"
 
+        # 结构化判定：豆包接口把业务结果放在 JSON 的 code 字段里，
+        # HTTP 200 只代表网关转发成功（例如 code=710010702 系统错误 也会带上 200）。
+        payload = None
+        try:
+            payload = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            raw_code = payload.get("code", payload.get("status_code"))
+            biz_code = None
+            if raw_code is not None:
+                try:
+                    biz_code = int(raw_code)
+                except (TypeError, ValueError):
+                    biz_code = None
+            if biz_code is not None:
+                if biz_code != 0:
+                    reason = payload.get("msg") or payload.get("message") or "未知错误"
+                    return FAILED, f"接口返回业务错误 code={biz_code} msg={reason}"
+                return SUCCESS, f"签到成功（业务码 code={biz_code}）"
+
         for keyword in self.config.success_keywords:
             if keyword.lower() in lowered:
                 return SUCCESS, f"签到成功（命中关键词：{keyword}）"
@@ -200,7 +221,7 @@ class CheckinClient:
                 attempts=attempt,
             )
 
-            logger.info(f"HTTP {response.status} → {status}", body=snippet[:600])
+            logger.debug(f"HTTP {response.status} → {status}", body=snippet[:200])
 
             if not self._should_retry(status, response.status):
                 break
