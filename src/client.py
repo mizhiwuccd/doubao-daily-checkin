@@ -200,7 +200,7 @@ class CheckinClient:
                 attempts=attempt,
             )
 
-            logger.debug(f"HTTP {response.status} → {status}", body=snippet[:200])
+            logger.info(f"HTTP {response.status} → {status}", body=snippet[:600])
 
             if not self._should_retry(status, response.status):
                 break
