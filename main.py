@@ -2,8 +2,8 @@
 """豆包「天天领额度」每日自动签到 —— 命令行入口。
 
 用法：
-    python main.py                # 正常签到
-    python main.py --dry-run      # 只打印将要发出的请求，不真的签到
+    python main.py                # 正常签到（签名模式）
+    python main.py --dry-run      # 只打印将要发出的请求，不发送任何请求
     python main.py --check        # 只检查配置是否完整
     python main.py --json         # 以 JSON 输出结果（方便被其他程序调用）
     python main.py --no-notify    # 跳过通知
@@ -21,11 +21,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 # 允许直接 `python main.py` 运行而不必先安装成包
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from src import __version__, logger  # noqa: E402
+from src import __version__, logger, signer  # noqa: E402
 from src.client import ALREADY, AUTH_FAILED, RISK, SUCCESS, CheckinClient, CheckinResult  # noqa: E402
 from src.config import Config, ConfigError, load_config  # noqa: E402
 from src.notifier import build_message, notify  # noqa: E402
@@ -51,10 +52,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def describe_request(config: Config) -> None:
     logger.info("配置检查通过", method=config.method, url=config.url)
     logger.info("Cookie", value=logger.mask(config.cookie))
+    logger.info("模式", mode="签名请求（a_bogus + msToken）" if config.sign_mode else "裸发请求（旧路径）")
     logger.info("请求头", keys=", ".join(sorted(config.headers)))
     logger.info("请求体", body=config.body[:200] if config.body else "<empty>")
     logger.info("超时/重试", timeout=f"{config.timeout}s", retries=config.retries)
     logger.info("通知通道", channels=", ".join(config.notify_channels) or "<none>")
+
+
+def describe_signed_dry_run(config: Config) -> None:
+    """签名模式的 dry-run：本地构造一次签名展示，不发任何网络请求。"""
+    ua = signer.signed_user_agent(config, config.headers)
+    web_id = config.web_id or "<运行时注册或从 Cookie 派生>"
+    query = signer.build_query(config, web_id)
+    bogus = signer.ABogus(ua).get_value(query, body=config.body)
+    parts = urlsplit(config.url)
+    base = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    logger.info("User-Agent", value=ua)
+    logger.info("公共查询串", query=query[:400])
+    logger.info("msToken", value="运行时从活动详情响应头 x-ms-token 取" if not config.ms_token else "使用配置值")
+    logger.info("a_bogus", length=f"{len(bogus)}位", preview=f"{bogus[:24]}...")
+    logger.info("最终 URL 形状", url=f"{base}?<公共参数>&msToken=...&a_bogus=...")
+    logger.info("领取策略", value="单次 POST，失败不重试（避免账号被短暂锁定）")
 
 
 def write_step_summary(result: CheckinResult) -> None:
@@ -89,9 +107,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         with logger.section("Dry Run（未发送真实请求）"):
-            logger.info(f"将请求 {config.method} {config.url}")
-            logger.info(f"Header count = {len(config.headers)}")
-            logger.info(f"Body = {config.body or '<empty>'}")
+            if config.sign_mode:
+                describe_signed_dry_run(config)
+            else:
+                logger.info(f"将请求 {config.method} {config.url}")
+                logger.info(f"Header count = {len(config.headers)}")
+                logger.info(f"Body = {config.body or '<empty>'}")
             logger.ok("dry-run 结束，未产生任何真实请求")
         return EXIT_OK
 
