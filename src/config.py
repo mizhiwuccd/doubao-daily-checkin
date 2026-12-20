@@ -58,6 +58,16 @@ def _get(*names: str, default: str = "") -> str:
     return default
 
 
+def _get_float(name: str, default: float) -> float:
+    raw = _get(name)
+    if not raw:
+        return default
+    try:
+        return max(0.0, float(raw))
+    except ValueError as exc:
+        raise ConfigError(f"{name} 必须是数字") from exc
+
+
 def _split_list(raw: str) -> list[str]:
     return [item.strip() for item in raw.replace("，", ",").split(",") if item.strip()]
 
@@ -98,6 +108,17 @@ class Config:
     # —— 通知 ——
     notify_channels: list = field(default_factory=list)
     notify_on_already: bool = False
+
+    # —— 签名模式（见 src/signer.py）——
+    sign_mode: bool = True              # DOUBAO_SIGN_MODE=0 可退回旧的裸发方式
+    signed_ua: str = ""                # DOUBAO_SIGNED_UA，留空则由 signer 补客户端标识
+    web_id: str = ""                   # DOUBAO_WEB_ID，留空则注册或由 Cookie 派生
+    ms_token: str = ""                 # DOUBAO_MS_TOKEN，留空则从 x-ms-token 响应头取
+    device_id: str = ""                # DOUBAO_DEVICE_ID，留空即可（实测允许为空）
+    web_version: str = ""              # DOUBAO_WEB_VERSION
+    pc_version: str = ""               # DOUBAO_PC_VERSION
+    version_code: str = ""             # DOUBAO_VERSION_CODE
+    sign_delay: float = 2.0            # DOUBAO_SIGN_DELAY，模拟打开页面到点击的停留秒数
 
     @property
     def is_configured(self) -> bool:
@@ -142,11 +163,17 @@ def load_config() -> Config:
         except json.JSONDecodeError as exc:
             raise ConfigError(f"DOUBAO_CHECKIN_BODY 不是合法 JSON：{exc}") from exc
 
+    sign_mode = _get("DOUBAO_SIGN_MODE", default="1").lower() not in {"0", "false", "no", "off"}
+
     retries_raw = _get("DOUBAO_RETRY", default="3")
     try:
         retries = max(1, int(retries_raw))
     except ValueError as exc:
         raise ConfigError("DOUBAO_RETRY 必须是整数") from exc
+
+    # 签名模式下强制单次：失败的领取尝试可能让账号被短暂锁定，重试只会加重
+    if sign_mode:
+        retries = 1
 
     return Config(
         cookie=cookie,
@@ -154,9 +181,9 @@ def load_config() -> Config:
         method=method,
         body=body,
         headers=headers,
-        timeout=float(_get("DOUBAO_TIMEOUT", default="20")),
+        timeout=float(_get_float("DOUBAO_TIMEOUT", 20.0)),
         retries=retries,
-        retry_backoff=float(_get("DOUBAO_RETRY_BACKOFF", default="3")),
+        retry_backoff=float(_get_float("DOUBAO_RETRY_BACKOFF", 3.0)),
         success_keywords=_split_list(_get("DOUBAO_SUCCESS_KEYWORDS")) or list(DEFAULT_SUCCESS_KEYWORDS),
         already_keywords=_split_list(_get("DOUBAO_ALREADY_KEYWORDS")) or list(DEFAULT_ALREADY_KEYWORDS),
         auth_keywords=_split_list(_get("DOUBAO_AUTH_KEYWORDS")) or list(DEFAULT_AUTH_KEYWORDS),
@@ -164,4 +191,13 @@ def load_config() -> Config:
         success_json_path=_split_list(_get("DOUBAO_SUCCESS_JSON_PATH")),
         notify_channels=_split_list(_get("DOUBAO_NOTIFY")),
         notify_on_already=_get("DOUBAO_NOTIFY_ON_ALREADY", default="0") in {"1", "true", "yes"},
+        sign_mode=sign_mode,
+        signed_ua=_get("DOUBAO_SIGNED_UA"),
+        web_id=_get("DOUBAO_WEB_ID"),
+        ms_token=_get("DOUBAO_MS_TOKEN"),
+        device_id=_get("DOUBAO_DEVICE_ID"),
+        web_version=_get("DOUBAO_WEB_VERSION"),
+        pc_version=_get("DOUBAO_PC_VERSION"),
+        version_code=_get("DOUBAO_VERSION_CODE"),
+        sign_delay=_get_float("DOUBAO_SIGN_DELAY", 2.0),
     )
